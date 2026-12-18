@@ -103,8 +103,40 @@ final class StreamResolver: @unchecked Sendable {
     /// Clients whose URLs were refused mid-play, benched for a while.
     private var benched: [String: Date] = [:]
 
+    /// A client whose link was refused is asked last for a while, never dropped: when
+    /// YouTube refuses one link of the only client that works, dropping it left every
+    /// later song with nothing to play.
     func bench(_ clientName: String) {
-        lock.lock(); benched[clientName] = Date().addingTimeInterval(30 * 60); lock.unlock()
+        lock.lock(); benched[clientName] = Date().addingTimeInterval(5 * 60); lock.unlock()
+    }
+
+    // MARK: Anonymous visitor id
+
+    /// The visitor id sent with the anonymous stream clients. Asked without one, or with
+    /// the signed-in page's, YouTube now often answers "Sign in to confirm you're not a
+    /// bot"; a fresh anonymous one is accepted. Renewed every few hours, and at once
+    /// when YouTube asks for that bot check.
+    private var anonVisitor: String?
+    private var anonVisitorAt = Date.distantPast
+
+    func anonymousVisitor(fresh: Bool = false) async -> String? {
+        lock.lock()
+        let current = anonVisitor
+        let age = Date().timeIntervalSince(anonVisitorAt)
+        lock.unlock()
+        if !fresh, let current, age < 6 * 3600 { return current }
+        var request = URLRequest(url: URL(string: "https://www.youtube.com/sw.js_data")!)
+        request.timeoutInterval = 10
+        request.setValue(InnerTube.webUserAgent, forHTTPHeaderField: "User-Agent")
+        if let (data, _) = try? await InnerTube.shared.session.data(for: request),
+           let text = String(data: data, encoding: .utf8),
+           let range = text.range(of: "Cg[A-Za-z0-9_%-]{20,}", options: .regularExpression) {
+            let raw = String(text[range])
+            let value = raw.removingPercentEncoding ?? raw
+            lock.lock(); anonVisitor = value; anonVisitorAt = Date(); lock.unlock()
+            return value
+        }
+        return current
     }
 
     private func isBenched(_ clientName: String) -> Bool {
@@ -134,8 +166,10 @@ final class StreamResolver: @unchecked Sendable {
         var lastReason: String?
         var hlsFallback: ResolvedStream?
 
-        let usable = Self.clients.filter { !isBenched($0.name) }
-        var attempts: [(client: Client, signedIn: Bool)] = (usable.isEmpty ? Self.clients : usable).map { ($0, false) }
+        let anonymous = await anonymousVisitor()
+        // Benched clients go to the back of the line rather than out of it.
+        let ordered = Self.clients.filter { !isBenched($0.name) } + Self.clients.filter { isBenched($0.name) }
+        var attempts: [(client: Client, signedIn: Bool)] = ordered.map { ($0, false) }
         // 256 kbps AAC is only ever offered to a signed-in Premium account, so ask as
         // the account first; anything less from that request is ignored.
         if quality == .aac256, tube.isSignedIn, itag == nil || itag == 141 {
@@ -156,7 +190,8 @@ final class StreamResolver: @unchecked Sendable {
                 running += 1
                 group.addTask {
                     await self.attempt(videoId: videoId, client: client, signedIn: signedIn,
-                                       visitor: visitor, quality: quality, itag: itag)
+                                       visitor: signedIn ? visitor : (anonymous ?? visitor),
+                                       quality: quality, itag: itag)
                 }
                 if !hedgeArmed && next < attempts.count {
                     hedgeArmed = true
@@ -216,8 +251,15 @@ final class StreamResolver: @unchecked Sendable {
     private func attempt(videoId: String, client: Client, signedIn: Bool, visitor: String?,
                          quality: AudioQuality, itag: Int?) async -> Outcome {
         do {
-            let json = try await player(videoId: videoId, client: client, visitorData: visitor, signedIn: signedIn)
-            let status = json.o("playabilityStatus")?.s("status") ?? ""
+            var json = try await player(videoId: videoId, client: client, visitorData: visitor, signedIn: signedIn)
+            var status = json.o("playabilityStatus")?.s("status") ?? ""
+            if status == "LOGIN_REQUIRED", !signedIn,
+               (json.o("playabilityStatus")?.s("reason") ?? "").localizedCaseInsensitiveContains("bot") {
+                // YouTube's bot check: ask once more with a new anonymous visitor id.
+                let renewed = await anonymousVisitor(fresh: true)
+                json = try await player(videoId: videoId, client: client, visitorData: renewed, signedIn: false)
+                status = json.o("playabilityStatus")?.s("status") ?? ""
+            }
             if status != "OK" {
                 let reason = json.o("playabilityStatus")?.s("reason") ?? status
                 // Permanent states won't change with another client.
@@ -252,7 +294,8 @@ final class StreamResolver: @unchecked Sendable {
                                            contentLength: nil, headers: ["User-Agent": client.userAgent],
                                            loudnessDb: loudness, clientName: client.name, itag: 0, isHLS: true))
             }
-            return .failed(nil, permanent: false)
+            let offered = (streaming?.a("adaptiveFormats") ?? []).objects.contains { ($0.s("mimeType") ?? "").hasPrefix("audio") }
+            return .failed(offered ? "YouTube only offered \(client.name) a stream format FYT can't play" : nil, permanent: false)
         } catch {
             return .failed(error.localizedDescription, permanent: false)
         }

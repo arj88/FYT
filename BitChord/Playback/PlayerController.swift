@@ -465,6 +465,7 @@ final class PlayerController {
                 let gainValue = built.1
                 let info = built.2
                 guard generation == self.loadGeneration else { return }
+                self.failedInARow = 0
                 self.knownDurations[self.active] = built.3
                 self.endHandled = false
                 self.gain[self.active] = gainValue
@@ -487,8 +488,15 @@ final class PlayerController {
                 guard generation == self.loadGeneration else { return }
                 self.isLoading = false
                 self.errorMessage = "\(song.title): \(error.localizedDescription)"
-                // Skip what can't be played rather than stopping the queue.
-                if autoplay && self.index + 1 < self.queue.count && self.party?.isActive != true {
+                // Skip what can't be played rather than stopping the queue, but not
+                // endlessly: when three in a row fail, YouTube is refusing everything.
+                self.failedInARow += 1
+                if self.failedInARow >= 3 {
+                    self.failedInARow = 0
+                    self.isPlaying = false
+                    self.errorMessage = "YouTube isn't giving FYT playable streams right now (\(error.localizedDescription)). Check your connection and try again in a minute."
+                    self.updateNowPlaying()
+                } else if autoplay && self.index + 1 < self.queue.count && self.party?.isActive != true {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     if generation == self.loadGeneration { self.advance(to: self.index + 1) }
                 } else {
@@ -593,6 +601,7 @@ final class PlayerController {
     }
 
     @ObservationIgnored private var recoveryAttempts: [String: Int] = [:]
+    @ObservationIgnored private var failedInARow = 0
 
     /// The buffer ran dry. After an Automix the playing item may not wait for data on
     /// its own (it was started on the beat), so it would stay stopped: make it wait and go on.
