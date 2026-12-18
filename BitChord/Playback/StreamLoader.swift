@@ -15,7 +15,9 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     private var chunks: [Int64: Data] = [:]
     private var totalLength: Int64?
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var refreshed = false
+    /// When the link was last replaced after a refusal. Links are tied to the network
+    /// they were made on, so moving between Wi-Fi and mobile data refuses them again later.
+    private var refreshedAt: Date?
     private var savedToCache = false
     let delegateQueue = DispatchQueue(label: "bitchord.streamloader")
 
@@ -124,9 +126,11 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
                 throw error
             } catch {
                 // Timeouts and dropped connections: try the same range again.
+                // A dropped connection or a few seconds without signal (a lift, a
+                // tunnel) shouldn't end the song: keep trying for about 15 seconds.
                 attempt += 1
-                if attempt >= 3 || Task.isCancelled { throw error }
-                try await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                if attempt >= 6 || Task.isCancelled { throw error }
+                try await Task.sleep(nanoseconds: UInt64(min(attempt, 4)) * 1_000_000_000)
             }
         }
         lock.lock(); chunks[start] = data; lock.unlock()
@@ -147,8 +151,8 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         guard let http = response as? HTTPURLResponse else { throw StreamError.noAudio }
         if http.statusCode == 403 || http.statusCode == 410 {
             // The URL expired or was refused; mint a fresh one once and retry.
-            if !refreshed {
-                refreshed = true
+            if refreshedAt.map({ Date().timeIntervalSince($0) > 45 }) ?? true {
+                refreshedAt = Date()
                 StreamResolver.shared.invalidate(videoId)
                 if Date().timeIntervalSince(stream.resolvedAt) < 10 * 60 {
                     // A young URL refused: this client's links aren't trusted right now.

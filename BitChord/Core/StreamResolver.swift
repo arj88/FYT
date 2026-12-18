@@ -4,7 +4,7 @@ import FoundationNetworking
 #endif
 
 /// A playable audio stream for one track.
-struct ResolvedStream {
+struct ResolvedStream: Sendable {
     var url: URL
     var mimeType: String
     var bitrate: Int
@@ -141,52 +141,61 @@ final class StreamResolver: @unchecked Sendable {
         if quality == .aac256, tube.isSignedIn, itag == nil || itag == 141 {
             attempts.insert((Self.clients[0], true), at: 0)
         }
-        for (client, signedIn) in attempts {
-            do {
-                let json = try await player(videoId: videoId, client: client, visitorData: visitor, signedIn: signedIn)
-                let status = json.o("playabilityStatus")?.s("status") ?? ""
-                if status != "OK" {
-                    lastReason = json.o("playabilityStatus")?.s("reason") ?? status
-                    // Permanent states won't change with another client.
-                    if status == "ERROR" { break }
-                    continue
+        // Ask the clients in order, but don't wait long on one: if the current ask has
+        // nothing playable after 1.5 s, the next one starts beside it and the first
+        // link that plays wins (BitChord 1.11.1's "hedged" ask).
+        var outcome = Outcome.failed(nil, permanent: false)
+        await withTaskGroup(of: Outcome.self) { group in
+            var next = 0
+            var running = 0
+            var hedgeArmed = false
+            func start(_ group: inout TaskGroup<Outcome>) {
+                guard next < attempts.count else { return }
+                let (client, signedIn) = attempts[next]
+                next += 1
+                running += 1
+                group.addTask {
+                    await self.attempt(videoId: videoId, client: client, signedIn: signedIn,
+                                       visitor: visitor, quality: quality, itag: itag)
                 }
-                let streaming = json.o("streamingData")
-                let loudness = json.o("playerConfig")?.o("audioConfig")?.double("loudnessDb")
-                var formats = (streaming?.a("adaptiveFormats") ?? []).objects.filter { f in
-                    let mime = f.s("mimeType") ?? ""
-                    return f.s("url") != nil && (mime.hasPrefix("audio/mp4") || ((quality.allowsOpus || itag != nil) && mime.hasPrefix("audio/webm")))
-                }
-                if let itag { formats = formats.filter { $0.int("itag") == itag } }
-                if signedIn { formats = formats.filter { $0.int("itag") == 141 } }
-                if let format = pick(formats, quality: quality) {
-                    let urlString = format.s("url")!
-                    guard let url = URL(string: urlString) else { continue }
-                    let length = format.s("contentLength").flatMap { Int64($0) }
-                    var stream = ResolvedStream(
-                        url: url, mimeType: format.s("mimeType") ?? "audio/mp4",
-                        bitrate: format.int("bitrate") ?? 0, contentLength: length,
-                        headers: ["User-Agent": client.userAgent],
-                        loudnessDb: loudness, clientName: client.name, itag: format.int("itag") ?? 0)
-                    stream.durationSeconds = format.double("approxDurationMs").map { $0 / 1000 }
-                        ?? json.o("videoDetails")?.double("lengthSeconds")
-                    // Read past the 1 MiB mark before trusting the URL: some clients'
-                    // URLs serve the opening and refuse everything after it.
-                    guard await Self.probe(stream) else {
-                        lastReason = "YouTube refused the \(client.name) stream"
-                        continue
+                if !hedgeArmed && next < attempts.count {
+                    hedgeArmed = true
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        return .hedge
                     }
-                    store(cacheKey, stream)
-                    return stream
                 }
-                if hlsFallback == nil, let hls = streaming?.s("hlsManifestUrl"), let url = URL(string: hls) {
-                    hlsFallback = ResolvedStream(url: url, mimeType: "application/x-mpegURL", bitrate: 0,
-                                                 contentLength: nil, headers: ["User-Agent": client.userAgent],
-                                                 loudnessDb: loudness, clientName: client.name, itag: 0, isHLS: true)
-                }
-            } catch {
-                lastReason = error.localizedDescription
             }
+            start(&group)
+            while let result = await group.next() {
+                switch result {
+                case .hedge:
+                    if running > 0 && !Task.isCancelled { start(&group) }
+                    continue
+                case .stream:
+                    outcome = result
+                    group.cancelAll()
+                    return
+                case .hls(let stream):
+                    running -= 1
+                    if hlsFallback == nil { hlsFallback = stream }
+                case .failed(let reason, let permanent):
+                    running -= 1
+                    if let reason { lastReason = reason }
+                    if permanent {
+                        group.cancelAll()
+                        return
+                    }
+                }
+                if running == 0 {
+                    if next < attempts.count { start(&group) } else { group.cancelAll(); return }
+                }
+            }
+        }
+        if case .stream(let stream) = outcome {
+            store(cacheKey, stream)
+            TrackDurations.record(videoId, stream.durationSeconds)
+            return stream
         }
         if let hlsFallback, itag == nil {
             store(cacheKey, hlsFallback)
@@ -194,6 +203,59 @@ final class StreamResolver: @unchecked Sendable {
         }
         if let lastReason { throw StreamError.unplayable(lastReason) }
         throw StreamError.noAudio
+    }
+
+    private enum Outcome: Sendable {
+        case stream(ResolvedStream)
+        case hls(ResolvedStream)
+        case failed(String?, permanent: Bool)
+        case hedge
+    }
+
+    /// One client's answer, probed past the first megabyte before it counts.
+    private func attempt(videoId: String, client: Client, signedIn: Bool, visitor: String?,
+                         quality: AudioQuality, itag: Int?) async -> Outcome {
+        do {
+            let json = try await player(videoId: videoId, client: client, visitorData: visitor, signedIn: signedIn)
+            let status = json.o("playabilityStatus")?.s("status") ?? ""
+            if status != "OK" {
+                let reason = json.o("playabilityStatus")?.s("reason") ?? status
+                // Permanent states won't change with another client.
+                return .failed(reason, permanent: status == "ERROR")
+            }
+            let streaming = json.o("streamingData")
+            let loudness = json.o("playerConfig")?.o("audioConfig")?.double("loudnessDb")
+            var formats = (streaming?.a("adaptiveFormats") ?? []).objects.filter { f in
+                let mime = f.s("mimeType") ?? ""
+                return f.s("url") != nil && (mime.hasPrefix("audio/mp4") || ((quality.allowsOpus || itag != nil) && mime.hasPrefix("audio/webm")))
+            }
+            if let itag { formats = formats.filter { $0.int("itag") == itag } }
+            if signedIn { formats = formats.filter { $0.int("itag") == 141 } }
+            if let format = pick(formats, quality: quality), let url = URL(string: format.s("url")!) {
+                let length = format.s("contentLength").flatMap { Int64($0) }
+                var stream = ResolvedStream(
+                    url: url, mimeType: format.s("mimeType") ?? "audio/mp4",
+                    bitrate: format.int("bitrate") ?? 0, contentLength: length,
+                    headers: ["User-Agent": client.userAgent],
+                    loudnessDb: loudness, clientName: client.name, itag: format.int("itag") ?? 0)
+                stream.durationSeconds = format.double("approxDurationMs").map { $0 / 1000 }
+                    ?? json.o("videoDetails")?.double("lengthSeconds")
+                // Read past the 1 MiB mark before trusting the URL: some clients'
+                // URLs serve the opening and refuse everything after it.
+                guard await Self.probe(stream) else {
+                    return .failed("YouTube refused the \(client.name) stream", permanent: false)
+                }
+                return .stream(stream)
+            }
+            if let hls = streaming?.s("hlsManifestUrl"), let url = URL(string: hls) {
+                return .hls(ResolvedStream(url: url, mimeType: "application/x-mpegURL", bitrate: 0,
+                                           contentLength: nil, headers: ["User-Agent": client.userAgent],
+                                           loudnessDb: loudness, clientName: client.name, itag: 0, isHLS: true))
+            }
+            return .failed(nil, permanent: false)
+        } catch {
+            return .failed(error.localizedDescription, permanent: false)
+        }
     }
 
     static let authBoundary: Int64 = 1024 * 1024

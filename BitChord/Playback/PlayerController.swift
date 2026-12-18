@@ -103,6 +103,7 @@ final class PlayerController {
         configureAudioSession()
         configureRemoteCommands()
         restoreQueue()
+        startWatchdog()
     }
 
     // MARK: Public API
@@ -451,17 +452,21 @@ final class PlayerController {
         duration = song.durationSeconds ?? 0
         invalidatePrepared()
         players[active].pause()
+        // The slot still holds the previous song's length; don't show or act on it.
+        knownDurations[active] = nil
         songDidStart(beforeLoad: true)
+        loadInFlight = true
 
         Task {
+            defer { if generation == self.loadGeneration { self.loadInFlight = false } }
             do {
                 let built = try await self.makeItem(for: song)
                 let item = built.0
                 let gainValue = built.1
                 let info = built.2
+                guard generation == self.loadGeneration else { return }
                 self.knownDurations[self.active] = built.3
                 self.endHandled = false
-                guard generation == self.loadGeneration else { return }
                 self.gain[self.active] = gainValue
                 self.streamInfo = info
                 let player = self.players[self.active]
@@ -500,10 +505,10 @@ final class PlayerController {
             return (configured(AVPlayerItem(url: url)), 1, "Local file · \(url.pathExtension.uppercased())", nil)
         }
         if let url = LibraryStore.downloadURL(for: song.videoId) {
-            return (configured(AVPlayerItem(url: url)), 1, "Downloaded · \(Self.codecName(url))", song.durationSeconds)
+            return (configured(AVPlayerItem(url: url)), 1, "Downloaded · \(Self.codecName(url))", TrackDurations.length(of: song, file: url))
         }
         if let url = AudioCache.url(for: song.videoId) {
-            return (configured(AVPlayerItem(url: url)), 1, "Cached · \(Self.codecName(url))", song.durationSeconds)
+            return (configured(AVPlayerItem(url: url)), 1, "Cached · \(Self.codecName(url))", TrackDurations.length(of: song, file: url))
         }
         var quality = settings.quality
         if quality.allowsOpus && !OpusSupport.isAvailable { quality = .high }
@@ -572,17 +577,70 @@ final class PlayerController {
             MainActor.assumeIsolated { self?.itemEnded(player: player) }
         }
         endObservers.append(token)
+        let stalled = NotificationCenter.default.addObserver(forName: AVPlayerItem.playbackStalledNotification,
+                                                             object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.itemStalled(player: player) }
+        }
+        endObservers.append(stalled)
         let failed = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification,
                                                             object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.itemFailed(player: player) }
         }
         endObservers.append(failed)
-        if endObservers.count > 8 {
+        while endObservers.count > 12 {
             NotificationCenter.default.removeObserver(endObservers.removeFirst())
         }
     }
 
     @ObservationIgnored private var recoveryAttempts: [String: Int] = [:]
+
+    /// The buffer ran dry. After an Automix the playing item may not wait for data on
+    /// its own (it was started on the beat), so it would stay stopped: make it wait and go on.
+    private func itemStalled(player: Int) {
+        guard player == active, isPlaying, castControls == nil else { return }
+        let p = players[active]
+        p.automaticallyWaitsToMinimizeStalling = true
+        p.rate = songRate
+    }
+
+    /// Checks every couple of seconds that a song meant to be playing is moving. A stream
+    /// that failed without AVPlayer saying so leaves it silently stuck: resume it, and if
+    /// it stays stuck, fetch a fresh link and carry on from the same spot.
+    @ObservationIgnored private var watchdog: Timer?
+    @ObservationIgnored private var watchedTime: Double = -1
+    @ObservationIgnored private var stuckSince: Date?
+    /// True while a song's stream is being found or fetched, which isn't being stuck.
+    @ObservationIgnored private var loadInFlight = false
+
+    private func startWatchdog() {
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.watchdogTick() }
+        }
+    }
+
+    private func watchdogTick() {
+        guard isPlaying, !loadInFlight, castControls == nil, party?.isActive != true, !fading,
+              let item = players[active].currentItem else { stuckSince = nil; return }
+        let t = CMTimeGetSeconds(players[active].currentTime())
+        guard t.isFinite else { return }
+        if abs(t - watchedTime) > 0.05 {
+            watchedTime = t
+            stuckSince = nil
+            return
+        }
+        let since = stuckSince ?? Date()
+        stuckSince = since
+        let stuck = Date().timeIntervalSince(since)
+        if stuck >= 4, players[active].timeControlStatus == .paused, item.status == .readyToPlay {
+            // Stopped by a stall rather than by the user: start it again.
+            players[active].automaticallyWaitsToMinimizeStalling = true
+            players[active].rate = songRate
+        }
+        if stuck >= 14 || item.status == .failed {
+            stuckSince = nil
+            itemFailed(player: active)
+        }
+    }
 
     /// The stream broke mid-song: fetch a fresh link and resume where it stopped, once.
     private func itemFailed(player: Int) {
@@ -591,7 +649,11 @@ final class PlayerController {
         if tries < 2 {
             recoveryAttempts[song.videoId] = tries + 1
             StreamResolver.shared.invalidate(song.videoId)
-            loadCurrent(autoplay: true, resumeAt: position)
+            loaders[song.videoId]?.cancelAll()
+            loaders[song.videoId] = nil
+            let at = position
+            loadCurrent(autoplay: true, resumeAt: at)
+            recoveryAttempts[song.videoId] = tries + 1
         } else {
             errorMessage = "\(song.title) stopped streaming. Skipping."
             if hasNext { next() } else { pauseLocal() }
@@ -660,8 +722,8 @@ final class PlayerController {
             }
             let item = prepared.0
             let g = prepared.1
-            self.knownDurations[slot] = prepared.3
             guard self.preparedSongId == song.videoId, slot == self.standby else { return }
+            self.knownDurations[slot] = prepared.3
             self.gain[slot] = g
             self.players[slot].volume = 0
             self.players[slot].replaceCurrentItem(with: item)
@@ -1024,6 +1086,8 @@ final class PlayerController {
     private func songDidStart(beforeLoad: Bool = false) {
         guard let song = current else { return }
         endHandled = false
+        recoveryAttempts = [:]
+        stuckSince = nil
         if let known = knownDurations[active], known > 0 { duration = known }
         startedAt = Date()
         scrobbled = false
