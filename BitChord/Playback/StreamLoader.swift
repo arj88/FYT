@@ -147,7 +147,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         request.timeoutInterval = 20
         for (k, v) in stream.headers { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
-        let (data, response) = try await StreamLoader.session.data(for: request)
+        let (data, response) = try await MediaHTTP.data(for: request, session: StreamLoader.session)
         guard let http = response as? HTTPURLResponse else { throw StreamError.noAudio }
         if http.statusCode == 403 || http.statusCode == 410 {
             // The URL expired or was refused; mint a fresh one once and retry.

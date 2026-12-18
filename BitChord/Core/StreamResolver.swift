@@ -311,7 +311,7 @@ final class StreamResolver: @unchecked Sendable {
         request.timeoutInterval = 8
         for (k, v) in stream.headers { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("bytes=\(start)-\(start + 16_383)", forHTTPHeaderField: "Range")
-        guard let (data, response) = try? await InnerTube.shared.session.data(for: request),
+        guard let (data, response) = try? await MediaHTTP.data(for: request, session: InnerTube.shared.session),
               let http = response as? HTTPURLResponse else { return false }
         return (200..<300).contains(http.statusCode) && !data.isEmpty
     }
